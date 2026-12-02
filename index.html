@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Happy Chicken</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:100%;height:100%;overflow:hidden}
+  body{background:#13a7ff;font-family:"Trebuchet MS",system-ui,sans-serif;
+       -webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+  #stage{position:relative;width:100%;height:100%;overflow:hidden;cursor:pointer;
+         touch-action:none;outline:none}
+  #cv{display:block;position:absolute;inset:0}
+  .hud{position:absolute;top:14px;left:14px;z-index:3;pointer-events:none}
+  .pill{background:#fff;border:3px solid #2b2b2b;border-radius:999px;
+        padding:5px 18px 7px;min-width:104px;text-align:center;
+        box-shadow:0 3px 0 rgba(43,43,43,.18)}
+  .pill .k{display:block;font-size:10px;font-weight:700;letter-spacing:.14em;
+           text-transform:uppercase;color:#5a6b78}
+  .pill .v{display:block;font-size:28px;font-weight:700;line-height:1.05;color:#2b2b2b}
+  .hint{position:absolute;bottom:6%;left:50%;transform:translateX(-50%);z-index:3;
+        background:#fff;border:3px solid #2b2b2b;border-radius:999px;
+        padding:8px 20px;font-size:14px;font-weight:700;color:#2b2b2b;
+        white-space:nowrap;pointer-events:none;transition:opacity .6s}
+  .hint.fade{opacity:0}
+  .loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+           color:#fff;font-size:20px;font-weight:700;z-index:4}
+  [hidden]{display:none!important}
+  @media (max-width:640px){
+    .hud{top:8px;left:8px}
+    .pill{padding:3px 12px 5px;min-width:82px}
+    .pill .v{font-size:22px}
+    .hint{font-size:12px;padding:7px 14px}
+  }
+</style>
+</head>
+<body>
+<div id="stage" tabindex="-1" role="application" aria-label="Happy Chicken. Press Space, click, or tap to move the hen and lay an egg.">
+  <canvas id="cv"></canvas>
+  <div class="hud"><div class="pill"><span class="k">Score</span><span class="v" id="score" aria-live="polite">0</span></div></div>
+  <div class="hint" id="hint">TAP / CLICK TO START &nbsp;·&nbsp; SPACE</div>
+  <div class="loading" id="loading">Loading&hellip;</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var stage = document.getElementById('stage');
+  var cv = document.getElementById('cv');
+  var ctx = cv.getContext('2d');
+  var scoreEl = document.getElementById('score');
+  var hint = document.getElementById('hint');
+  var loading = document.getElementById('loading');
+
+  var W = 0, H = 0, dpr = 1, S = 1;
+  // The "mother hen" is the supplied chick sprite scaled up, so its size is
+  // the only thing that separates it from the chicks that hatch later.
+  var HEN_W = 150, HEN_H = 148, EGG_W = 30, EGG_H = 37, CHICK_W = 64, CHICK_H = 63;
+  var HEN_SPEED = 1500, CHICK_SPEED = 180;
+  var CRACK_MS = 5000, HATCH_MS = 10000, IDLE_MS = 450;
+  var MAX_EGGS = 160, MAX_CHICKS = 90;
+
+  var score = 0, eggs = [], chicks = [];
+  var hen = { x: 0, y: 0, tx: 0, ty: 0, face: 1 };
+  var imgs = {}, sounds = {}, idleFrames = [], runFrames = [];
+  var started = false, lastAct = 0, lastCluck = 0, lastFrame = 0;
+
+  var PICS = {
+    hen: 'assets/chick-idle-1.png',
+    egg: 'assets/egg.png',
+    crack: 'assets/egg-crack.png'
+  };
+  for (var i = 1; i <= 7; i++) PICS['idle' + i] = 'assets/chick-idle-' + i + '.png';
+  PICS.run1 = 'assets/chick-run-1.png';
+  PICS.run2 = 'assets/chick-run-2.png';
+
+  var SND = {
+    lay: 'assets/lay.mp3',
+    crack: 'assets/hatch.mp3',
+    chick: 'assets/chick.mp3',
+    cluck: 'assets/cluck.mp3'
+  };
+
+  function loadImage(src) {
+    return new Promise(function (resolve) {
+      var im = new Image();
+      im.onload = function () { resolve(im); };
+      im.onerror = function () { resolve(im); };
+      im.src = src;
+    });
+  }
+
+  function play(key, vol) {
+    try {
+      var a = sounds[key].cloneNode();
+      a.volume = vol;
+      var p = a.play();
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {}
+  }
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  function resize() {
+    W = stage.clientWidth;
+    H = stage.clientHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    cv.style.width = W + 'px';
+    cv.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    S = clamp(Math.min(W, H) / 620, 0.6, 1);
+    hen.tx = clamp(hen.tx, HEN_W * S / 2, Math.max(HEN_W * S / 2, W - HEN_W * S / 2));
+    hen.ty = clamp(hen.ty, HEN_H * S / 2, Math.max(HEN_H * S / 2, H - HEN_H * S / 2));
+  }
+
+  function spawnChick(x, y, now) {
+    chicks.push({ x: x, y: y - CHICK_H * S * 0.22, dir: Math.random() < 0.5 ? -1 : 1, born: now });
+    if (chicks.length > MAX_CHICKS) chicks.shift();
+    play('chick', 0.5);
+  }
+
+  // One action = one point + one egg. Space has no pointer position, so it picks a random spot.
+  function act(px, py) {
+    if (!started) return;
+    var now = performance.now();
+    if (now - lastAct < 60) return;
+    lastAct = now;
+
+    var x, y;
+    if (px == null) {
+      x = 70 * S + Math.random() * Math.max(1, W - 140 * S);
+      y = 90 * S + Math.random() * Math.max(1, H - 180 * S);
+    } else {
+      x = px;
+      y = py;
+    }
+    x = clamp(x, HEN_W * S / 2, Math.max(HEN_W * S / 2, W - HEN_W * S / 2));
+    y = clamp(y, HEN_H * S / 2, Math.max(HEN_H * S / 2, H - HEN_H * S / 2));
+    hen.tx = x;
+    hen.ty = y;
+
+    score += 1;
+    scoreEl.textContent = score;
+    eggs.push({ x: x, y: y + HEN_H * S * 0.3, born: now, cracked: false });
+    if (eggs.length > MAX_EGGS) eggs.shift();
+
+    play('lay', 0.55);
+    if (now - lastCluck > 1400) { lastCluck = now; play('cluck', 0.3); }
+    hint.classList.add('fade');
+  }
+
+  function update(dt, t) {
+    var dx = hen.tx - hen.x, dy = hen.ty - hen.y;
+    var dist = Math.hypot(dx, dy);
+    if (dist > 1) {
+      var step = HEN_SPEED * S * dt;
+      if (step >= dist) { hen.x = hen.tx; hen.y = hen.ty; }
+      else { hen.x += dx / dist * step; hen.y += dy / dist * step; }
+      if (Math.abs(dx) > 4) hen.face = dx > 0 ? 1 : -1;
+    }
+
+    for (var i = eggs.length - 1; i >= 0; i--) {
+      var e = eggs[i], age = t - e.born;
+      if (!e.cracked && age >= CRACK_MS) { e.cracked = true; play('crack', 0.45); }
+      if (age >= HATCH_MS) { spawnChick(e.x, e.y, t); eggs.splice(i, 1); }
+    }
+
+    for (var j = chicks.length - 1; j >= 0; j--) {
+      var c = chicks[j];
+      if (t - c.born >= IDLE_MS) c.x += c.dir * CHICK_SPEED * S * dt;
+      if (c.x < -CHICK_W * S || c.x > W + CHICK_W * S) chicks.splice(j, 1);
+    }
+  }
+
+  function draw(t) {
+    ctx.clearRect(0, 0, W, H);
+
+    for (var i = 0; i < eggs.length; i++) {
+      var e = eggs[i];
+      var drop = Math.min(1, (t - e.born) / 280);
+      var y = e.y - (1 - drop) * 26 * S;
+      ctx.drawImage(e.cracked ? imgs.crack : imgs.egg,
+        e.x - EGG_W * S / 2, y - EGG_H * S / 2, EGG_W * S, EGG_H * S);
+    }
+
+    for (var j = 0; j < chicks.length; j++) {
+      var c = chicks[j], age = t - c.born;
+      var idle = age < IDLE_MS;
+      var frames = idle ? idleFrames : runFrames;
+      var im = frames[Math.floor(age / (idle ? 90 : 140)) % frames.length];
+      if (!im) continue;
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      // The supplied chick art faces left; flip it when walking right.
+      if (c.dir > 0) ctx.scale(-1, 1);
+      ctx.drawImage(im, -CHICK_W * S / 2, -CHICK_H * S / 2, CHICK_W * S, CHICK_H * S);
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.translate(hen.x, hen.y);
+    // The hen uses the same left-facing chick sprite; flip it when walking right.
+    if (hen.face > 0) ctx.scale(-1, 1);
+    ctx.drawImage(imgs.hen, -HEN_W * S / 2, -HEN_H * S / 2, HEN_W * S, HEN_H * S);
+    ctx.restore();
+  }
+
+  function loop(t) {
+    var dt = Math.min(0.05, (t - lastFrame) / 1000);
+    lastFrame = t;
+    update(dt, t);
+    draw(t);
+    requestAnimationFrame(loop);
+  }
+
+  function pointerAct(e) {
+    if (e.button && e.button !== 0) return;
+    e.preventDefault();
+    // Give this page keyboard focus so the very next Space press is received.
+    stage.focus();
+    var r = cv.getBoundingClientRect();
+    act(e.clientX - r.left, e.clientY - r.top);
+  }
+
+  function bindInputs() {
+    if (window.PointerEvent) {
+      stage.addEventListener('pointerdown', pointerAct, { passive: false });
+    } else {
+      stage.addEventListener('mousedown', pointerAct, { passive: false });
+      stage.addEventListener('touchstart', function (e) {
+        e.preventDefault();
+        stage.focus();
+        var t = e.changedTouches[0];
+        if (!t) return;
+        var r = cv.getBoundingClientRect();
+        act(t.clientX - r.left, t.clientY - r.top);
+      }, { passive: false });
+    }
+    // Space = exactly one point per physical key press. Ignore the browser's
+    // auto-repeat so holding the key down cannot inflate the score. Listening
+    // on window (and auto-focusing the stage) makes Space work even when the
+    // page has just loaded inside a preview panel or an iframe.
+    window.addEventListener('keydown', function (e) {
+      if (e.code === 'Space' || e.key === ' ' || e.keyCode === 32) {
+        e.preventDefault();
+        if (e.repeat) return;
+        act(null);
+      }
+    });
+    // The parent site forwards Space when the iframe does not hold keyboard focus.
+    window.addEventListener('message', function (e) {
+      if (e.data && e.data.type === 'hc-space') act(null);
+    });
+  }
+
+  function init() {
+    for (var i = 1; i <= 7; i++) idleFrames.push(imgs['idle' + i]);
+    runFrames.push(imgs.run1, imgs.run2);
+    Object.keys(SND).forEach(function (k) {
+      var a = new Audio();
+      a.src = SND[k];
+      a.preload = 'auto';
+      sounds[k] = a;
+    });
+
+    resize();
+    hen.x = hen.tx = W / 2;
+    hen.y = hen.ty = H * 0.52;
+    window.addEventListener('resize', resize);
+    bindInputs();
+
+    loading.hidden = true;
+    started = true;
+    // itch.io embeds the game in an iframe, where focusing without a user
+    // gesture is blocked; the first click/tap focuses the stage instead.
+    if (window.self === window.top) stage.focus();
+    lastFrame = performance.now();
+    requestAnimationFrame(loop);
+  }
+
+  var keys = Object.keys(PICS);
+  Promise.all(keys.map(function (k) {
+    return loadImage(PICS[k]).then(function (im) { imgs[k] = im; });
+  })).then(init);
+})();
+</script>
+</body>
+</html>
